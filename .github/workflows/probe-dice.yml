@@ -1,0 +1,18 @@
+# One-off probe: can GitHub-hosted runners reach dice.fm (Railway's IPs get 403)?
+name: probe-dice
+on:
+  push:
+    branches: [probe/dice-gha]
+  workflow_dispatch:
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fetch DICE pages and report status
+        run: |
+          UA='Mozilla/5.0 (Macintosh; Intel Mac OS X 14_5) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36'
+          for u in https://dice.fm/artist/bonobo-wwqr https://dice.fm/artist/kendrick-lamar-q5rp "https://dice.fm/artists?letter=k" https://www.bandsintown.com/a/37334-jon-hopkins; do
+            code=$(curl -s -A "$UA" -o body.html -w '%{http_code}' "$u")
+            next=$(grep -c '__NEXT_DATA__' body.html || true)
+            echo "RESULT $code next_data=$next $u"
+          done
