@@ -10,19 +10,38 @@ Plus the normalisers feeding them. No internal pulse_api deps.
 import hashlib
 import re
 import unicodedata
+from datetime import timedelta
 
 from dateutil import parser as dateparser
 
 
+# A UTC timestamp before this hour (and not exactly midnight) is almost always
+# an evening show in the Americas the night before: 8pm Toronto = 01:00Z.
+EARLY_UTC_HOUR = 8
+
+
 def date_bucket(date: str | None) -> str | None:
-    """Extract YYYY-MM-DD from a date string."""
+    """Local calendar day, YYYY-MM-DD, of an event.
+
+    Source strings with an offset ("2027-02-06T20:00:00-05:00") already carry
+    the local date. Rows read back from the database are UTC, so the same
+    show comes back as 2027-02-07T01:00:00+00:00; without correction it would
+    be bucketed a day late and never match its own fingerprint. A UTC time
+    before EARLY_UTC_HOUR is therefore treated as the previous local day.
+    Exactly midnight UTC means "date only, time unknown" and is left alone.
+    """
     if not date:
         return None
     try:
         dt = dateparser.parse(date)
-        return dt.strftime("%Y-%m-%d") if dt else date[:10]
     except (ValueError, OverflowError):
         return date[:10]
+    if not dt:
+        return date[:10]
+    if (dt.utcoffset() is not None and dt.utcoffset().total_seconds() == 0
+            and dt.hour < EARLY_UTC_HOUR and (dt.hour, dt.minute, dt.second) != (0, 0, 0)):
+        dt = dt - timedelta(days=1)
+    return dt.strftime("%Y-%m-%d")
 
 
 def fold(text: str) -> str:

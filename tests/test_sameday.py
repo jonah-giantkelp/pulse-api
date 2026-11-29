@@ -64,3 +64,12 @@ def test_partial_venue_match_with_different_cities_asks():
 def test_two_known_venues_same_city_asks():
     v, _ = same_show_verdict(_e("Depot Mayfield", "Manchester", "GB"), _e("The Warehouse Project", "Manchester", "GB"))
     assert v == "ask"
+
+
+def test_date_bucket_uses_local_day():
+    from pulse_api.sync.fingerprint import date_bucket
+    assert date_bucket("2027-02-06T20:00:00-05:00") == "2027-02-06"   # source string, local
+    assert date_bucket("2027-02-07T01:00:00+00:00") == "2027-02-06"   # same show read back as UTC
+    assert date_bucket("2027-02-06T00:00:00+00:00") == "2027-02-06"   # date-only row
+    assert date_bucket("2027-02-06T19:00:00+00:00") == "2027-02-06"   # London evening
+    assert date_bucket("2027-01-08T10:00:00+00:00") == "2027-01-08"   # Tokyo evening

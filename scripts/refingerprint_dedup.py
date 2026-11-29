@@ -28,7 +28,7 @@ logger = logging.getLogger("refingerprint")
 
 from pulse_api.db import supabase  # noqa: E402
 from pulse_api.sync.dedup import TICKETING_SOURCES  # noqa: E402
-from pulse_api.sync.fingerprint import make_fingerprint, make_fingerprint_loose  # noqa: E402
+from pulse_api.sync.fingerprint import date_bucket, make_fingerprint, make_fingerprint_loose  # noqa: E402
 from pulse_api.sync.persistence import store_external_id  # noqa: E402
 from pulse_api.sync.sameday import SAME_DAY_WINDOW_H, is_same_show, same_show_verdict  # noqa: E402
 
@@ -103,6 +103,8 @@ def plan_merges(events: list[dict], links: list[dict], *, use_ai: bool) -> tuple
             for b in evs[i + 1:]:
                 if dateparser.parse(b["date"]) - ta > window:
                     break
+                if date_bucket(a["date"]) != date_bucket(b["date"]):
+                    continue   # neighbouring nights, not the same day
                 key = tuple(sorted((a["id"], b["id"])))
                 if key in seen_pairs:
                     continue

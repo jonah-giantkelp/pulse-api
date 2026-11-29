@@ -23,7 +23,6 @@ from pulse_api.ai import metrics as ai_metrics
 from pulse_api.ai.distiller import distill_posts, enrich_dateless_gigs, web_enrich_event
 from pulse_api.db import supabase
 from pulse_api.sources.bandsintown import BandsintownSource
-from pulse_api.sources.concerts import ConcertsTrackerSource
 from pulse_api.sources.dice import DiceSource
 from pulse_api.sources.instagram import InstagramSource
 from pulse_api.sources.ra import RASource
@@ -35,6 +34,7 @@ from pulse_api.sources.website import scrape_artist_website
 from pulse_api.sources.browser import close_session
 from pulse_api.sync.health import SourceHealth
 from pulse_api.sync.errors import explain_shapes, shape_hash
+from pulse_api.sync.relink import relink_stale
 from pulse_api.sync.adapters import event_to_row, post_to_row
 from pulse_api.sync.cursors import (
     get_cursor,
@@ -841,6 +841,19 @@ async def run_daily_sync(include_social: bool = True):
         explain_shapes(health.error_messages())
     except Exception as e:
         logger.warning("error explanations skipped: %s", str(e)[:100])
+    # Repair ids that 404'd two days running on otherwise-healthy sources.
+    try:
+        repaired = await relink_stale(health, skip=SKIP_SOURCES)
+        if repaired:
+            logger.info("🔗 Relinked: %s", ", ".join(f"{k}={v}" for k, v in repaired.items()))
+            run_stats["relinked"] = repaired
+    except Exception as e:
+        logger.warning("relink skipped: %s", str(e)[:100])
+    finally:
+        try:
+            await close_session()   # relink may have reopened the browser
+        except Exception:
+            pass
     await notify_admins_of_failures(health)
 
     return run_stats

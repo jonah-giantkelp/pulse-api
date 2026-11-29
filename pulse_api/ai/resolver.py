@@ -14,7 +14,6 @@ from pulse_api.sources.bandsintown import BandsintownSource
 from pulse_api.sources.instagram import InstagramSource
 from pulse_api.sources.twitter import TwitterSource
 from pulse_api.sources.skiddle import SkiddleSource
-from pulse_api.sources.concerts import ConcertsTrackerSource
 from pulse_api.sources.ra import RASource
 from pulse_api.sources.dice import DiceSource
 from pulse_api.sources.songkick import SongkickSource
@@ -29,7 +28,7 @@ PLATFORMS = {
     "instagram": InstagramSource,
     "twitter": TwitterSource,
     "skiddle": SkiddleSource,
-    "concerts_tracker": ConcertsTrackerSource,
+    # concerts_tracker (RapidAPI) retired 2026-11-26: budget exhausted, low value.
     "ra": RASource,
     "dice": DiceSource,
     "songkick": SongkickSource,
@@ -333,7 +332,6 @@ _SEARCH_ONLY_PLATFORMS = {
     "ticketmaster",
     "bandsintown",
     "skiddle",
-    "concerts_tracker",
     "dice",
     "songkick",
 }

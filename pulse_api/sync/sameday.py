@@ -21,13 +21,14 @@ from difflib import SequenceMatcher
 from dateutil import parser as dateparser
 
 from pulse_api.db import supabase
-from pulse_api.sync.fingerprint import fold, normalise_city, normalise_venue
+from pulse_api.sync.fingerprint import date_bucket, fold, normalise_city, normalise_venue
 
 logger = logging.getLogger(__name__)
 
-# Two timestamps this close are "the same day" even across a UTC/local shift.
-# Consecutive-night residencies are 24h apart and must NOT collide.
-SAME_DAY_WINDOW_H = 18
+# Query window around the incoming event; candidates are then kept only when
+# date_bucket (local calendar day) matches, so consecutive nights never collide
+# however the timestamps happen to fall.
+SAME_DAY_WINDOW_H = 30
 VENUE_SIMILAR = 0.6              # worth merging when nothing else contradicts
 VENUE_SAME = 0.8                 # merge regardless of city strings
 
@@ -93,8 +94,10 @@ A: {ta} | {da} | venue: {va} | city: {ca} | country: {coa} | source: {sa}
 B: {tb} | {db} | venue: {vb} | city: {cb} | country: {cob} | source: {sb}
 
 Context: cities may be spelt differently or given as a suburb (Assago is Milan,
-South Yarra is Melbourne, Praha 9 is Prague). A venue known by two names
-(Nilson Nelson Gymnasium / Arena Nilson Nelson) is the same venue. Two clearly
+South Yarra is Melbourne, Praha 9 is Prague, Brno-město is Brno). A venue known
+by two names (Nilson Nelson Gymnasium / Arena Nilson Nelson), a hall and the
+organisation resident in it (Walt Disney Concert Hall / LA Phil), or a club
+inside a hotel (SONO Music Club / Sono Hotel) is the same venue. Two clearly
 different venues in two clearly different places means two different shows.
 
 Reply JSON: {{"same": true|false, "confidence": "high"|"medium"|"low", "reason": "<one sentence>"}}"""
@@ -166,7 +169,8 @@ def find_same_day_candidates(event: dict) -> list[dict]:
             more = (supabase.table("events").select(EVENT_FIELDS).gte("date", lo).lte("date", hi)
                     .in_("id", chunk).execute().data)
             rows.extend(more)
-        return [r for r in rows if _exact(r)]
+        bucket = date_bucket(event["date"])
+        return [r for r in rows if _exact(r) and date_bucket(r.get("date")) == bucket]
     except Exception as e:
         logger.warning("same-day lookup failed: %s", str(e)[:80])
         return []
