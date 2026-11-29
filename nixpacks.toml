@@ -1,9 +1,13 @@
 [variables]
 NIXPACKS_POETRY_VERSION = "2.4.1"
+# Poetry lives in its own venv so installing the app's deps (attrs, anyio,
+# cryptography…) into /opt/venv can't break the pip/poetry doing the installing.
+POETRY_VIRTUALENVS_CREATE = "false"
 
 [phases.install]
 cmds = [
   "python -m venv --copies /opt/venv",
-  ". /opt/venv/bin/activate && pip install poetry==2.4.1 && poetry install --no-interaction --no-ansi",
+  "python -m venv /opt/poetry && /opt/poetry/bin/pip install --no-cache-dir poetry==2.4.1",
+  ". /opt/venv/bin/activate && /opt/poetry/bin/poetry install --no-interaction --no-ansi",
   ". /opt/venv/bin/activate && playwright install --with-deps chromium"
 ]
