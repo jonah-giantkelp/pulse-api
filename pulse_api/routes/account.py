@@ -4,7 +4,7 @@ import logging
 
 from flask import Blueprint, g, jsonify, request
 
-from pulse_api.auth import is_approved, require_auth
+from pulse_api.auth import is_admin, is_approved, require_auth
 from pulse_api.db import supabase
 
 logger = logging.getLogger(__name__)
@@ -17,7 +17,8 @@ account_bp = Blueprint("account", __name__)
 def access_status():
     """Whether this account has been approved. Exempt from the approval
     gate itself so the app can poll it from the pending screen."""
-    return jsonify({"approved": is_approved(g.user_id, g.user_email)})
+    approved = is_approved(g.user_id, g.user_email)
+    return jsonify({"approved": approved, "is_admin": approved and is_admin(g.user_id)})
 
 
 @account_bp.post("/me/push-token")

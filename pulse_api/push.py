@@ -57,6 +57,7 @@ async def send_push_to_user(
     body: str,
     results: list | None = None,
     artist_images: list[str] | None = None,
+    badge: int | None = None,
 ) -> int:
     """Send an alert push to every registered device for a user.
 
@@ -86,6 +87,8 @@ async def send_push_to_user(
     payload: dict = {
         "aps": {"alert": {"title": title, "body": body}, "sound": "default"}
     }
+    if badge is not None:
+        payload["aps"]["badge"] = badge   # app-icon count; the app clears it when the feed is read
     if artist_images:
         payload["aps"]["mutable-content"] = 1
         payload["artist_images"] = artist_images[:3]

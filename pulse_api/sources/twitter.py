@@ -4,7 +4,7 @@ import re
 import httpx
 
 from pulse_api.config import settings
-from pulse_api.sources.base import SocialSource, SearchResult, SocialPostResult
+from pulse_api.sources.base import SocialSource, SearchResult, SocialPostResult, raise_for_status
 
 logger = logging.getLogger(__name__)
 
@@ -28,7 +28,7 @@ class TwitterSource(SocialSource):
                     headers=self.headers,
                     params={"query": name, "section": "people", "limit": "10"},
                 )
-                resp.raise_for_status()
+                raise_for_status(resp)
                 data = resp.json()
 
             users = data.get("results", [])
@@ -101,7 +101,7 @@ class TwitterSource(SocialSource):
                 headers=self.headers,
                 params={"username": handle, "limit": str(min(limit, 100))},
             )
-            resp.raise_for_status()
+            raise_for_status(resp)
             data = resp.json()
 
         tweets = data.get("results", [])

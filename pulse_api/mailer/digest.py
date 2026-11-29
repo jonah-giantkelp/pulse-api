@@ -330,6 +330,16 @@ def _record_notifications(user_id: str, events: list[dict]) -> None:
         )
 
 
+def _unread_count(user_id: str) -> int | None:
+    """Unread in-app notifications, for the app-icon badge. None on failure (badge untouched)."""
+    try:
+        res = (supabase.table("user_notifications").select("id", count="exact")
+               .eq("user_id", user_id).is_("read_at", "null").execute())
+        return res.count or 0
+    except Exception:
+        return None
+
+
 def _log_digest_sent(user_id: str, event_count: int) -> None:
     """Record that we sent a digest to this user."""
     supabase.table("email_digest_log").insert({
@@ -402,6 +412,7 @@ async def send_daily_digests() -> dict:
                     "PULSE",
                     _pick_push_copy(events),
                     artist_images=_ranked_artist_images(events),
+                    badge=_unread_count(user_id),
                 )
                 if pushed:
                     logger.info("[DIGEST] Pushed to %d device(s) for %s", pushed, user_id)

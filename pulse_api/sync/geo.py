@@ -10,6 +10,8 @@ Design constraints:
   hand-maintained alias list.
 """
 
+import re
+
 # ─────────────────────────────────────────────
 # Canonical city list
 # ─────────────────────────────────────────────
@@ -38,6 +40,8 @@ CITIES = [
      "aliases": ["barcelona"]},
     {"key": "manchester", "display": "Manchester", "country": "GB",
      "aliases": ["manchester", "salford"]},
+    {"key": "copenhagen", "display": "Copenhagen", "country": "DK",
+     "aliases": ["copenhagen", "københavn", "kobenhavn", "copenhague", "frederiksberg"]},
 ]
 
 _ALIAS_TO_CITY = {
@@ -99,6 +103,9 @@ def location_filter_clause(
 # ─────────────────────────────────────────────
 
 # Bandsintown gives English country names in "City, Country" location strings.
+# London postcode districts: E, EC, N, NW, SE, SW, W, WC followed by a digit.
+_LONDON_POSTCODE = re.compile(r"^(?:EC|WC|E|N|NW|SE|SW|W)\d", re.I)
+
 _COUNTRY_NAME_TO_ISO = {
     "united kingdom": "GB", "uk": "GB", "great britain": "GB",
     "england": "GB", "scotland": "GB", "wales": "GB",
@@ -241,6 +248,25 @@ def extract_geo(source: str, raw: dict) -> tuple[str | None, str | None]:
             city = location.strip()
         if not country:
             country = _TZ_TO_ISO.get(raw.get("timezone") or "")
+        return city, country
+
+    if source == "songkick":
+        # JSON-LD MusicEvent: location.address.{addressLocality, addressCountry, postalCode}.
+        # Locality is often a borough ("Brixton") and country a name ("UK").
+        loc = raw.get("location") or {}
+        addr = (loc.get("address") or {}) if isinstance(loc, dict) else {}
+        city = (addr.get("addressLocality") or "").strip() or None
+        if city:
+            city = re.sub(r"\s*\([^)]*\)\s*$", "", city) or city   # "Los Angeles (LA)" → "Los Angeles"
+        country = (addr.get("addressCountry") or "").strip()
+        if isinstance(country, dict):
+            country = country.get("name") or ""
+        # Names first ("UK" is a name, not an ISO code), then alpha-3, then alpha-2.
+        country = (_COUNTRY_NAME_TO_ISO.get(country.lower())
+                   or (_alpha3_to_alpha2(country) if len(country) == 3 else None)
+                   or (country.upper() if len(country) == 2 else None))
+        if country == "GB" and _LONDON_POSTCODE.match((addr.get("postalCode") or "").strip()):
+            city = "London"
         return city, country
 
     if source == "skiddle":

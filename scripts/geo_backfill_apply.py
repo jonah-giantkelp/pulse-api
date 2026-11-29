@@ -3,6 +3,10 @@ raw_data via propose_geo and write the rows that change.
 
 Run scripts/geo_backfill_dryrun.py first; this performs the same computation
 and writes it. Re-running the dry run afterwards should report 0 changes.
+
+ALWAYS follow with scripts/refingerprint_dedup.py: changing a city changes the
+loose fingerprint, and rows that were duplicates under the old spelling are
+only found once the fingerprints are recomputed.
 """
 
 import logging
@@ -68,12 +72,14 @@ def main():
 
     logger.info("✅ Updated %d rows, %d failed", ok, failed)
 
-    # Post-check: London count must be unchanged (alias merges never touch it)
+    # Post-check: London rows may only be gained (boroughs/postcodes resolving to
+    # London), never lost — losing one means an alias or homonym rule misfired.
     after = fetch_all_events()
     london_after = sum(1 for e in after if e.get("city") == "London")
-    logger.info("London rows before: %d, after: %d", london_before, london_after)
-    if london_after != london_before:
-        logger.error("❌ LONDON COUNT CHANGED — investigate immediately")
+    logger.info("London rows before: %d, after: %d (+%d promoted)",
+                london_before, london_after, london_after - london_before)
+    if london_after < london_before:
+        logger.error("❌ LONDON ROWS LOST (%d) — investigate immediately", london_before - london_after)
     by_city = Counter(e.get("city") for e in after)
     logger.info("Top cities now: %s", by_city.most_common(12))
 

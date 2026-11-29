@@ -17,45 +17,25 @@ import re
 
 from bs4 import BeautifulSoup
 
-from pulse_api.sources.base import EventSource, SearchResult, EventResult
-from pulse_api.sources.scraping import (
-    direct_fetch,
-    extract_json_ld,
-    search_url,
-)
+from pulse_api.sources.base import EventSource, SearchResult, EventResult, SourceError
+from pulse_api.sources.scraping import direct_fetch, extract_json_ld
 
 logger = logging.getLogger(__name__)
 
-_DICE_ARTIST_RE = re.compile(r"dice\.fm/artist/([^/?#]+)")
-
-
 class DiceSource(EventSource):
     async def search_artist(self, name: str) -> list[SearchResult]:
-        """Find a DICE artist slug via web search."""
-        url = await search_url(
-            name,
-            "dice.fm",
-            path_pattern="/artist/",
-            source_name="DICE",
-        )
-        if not url:
-            logger.info("DICE: search %r → no results", name)
-            return []
+        """Find DICE artist slug(s) via the public A–Z directory (no AI)."""
+        from pulse_api.sources import dice_directory
 
-        m = _DICE_ARTIST_RE.search(url)
-        if not m:
-            logger.info("DICE: search %r → URL didn't match artist pattern", name)
+        slugs = await dice_directory.lookup(name)
+        if not slugs:
+            logger.info("DICE: directory has no entry for %r", name)
             return []
-
-        slug = m.group(1)
-        logger.info("DICE: search %r → slug %s", name, slug)
+        logger.info("DICE: directory %r → %s", name, ", ".join(slugs))
         return [
-            SearchResult(
-                platform="dice",
-                platform_id=slug,
-                name=name,
-                url=f"https://dice.fm/artist/{slug}",
-            )
+            SearchResult(platform="dice", platform_id=slug, name=name,
+                         url=f"https://dice.fm/artist/{slug}")
+            for slug in slugs
         ]
 
     async def get_events(
@@ -75,12 +55,12 @@ class DiceSource(EventSource):
             logger.info("DICE: %d event(s) via __NEXT_DATA__ for %s", len(results), artist_slug)
             return results
 
-        # --- Fallback: JSON-LD on direct fetch ---
+        # --- Fallback: JSON-LD on direct fetch (page shape changed) ---
+        logger.warning("DICE: __NEXT_DATA__ shape unrecognised for %s, trying JSON-LD", artist_slug)
         results = await self._extract_from_json_ld(url, city)
-        if results:
-            logger.info("DICE: %d event(s) via JSON-LD for %s", len(results), artist_slug)
-        else:
-            logger.info("DICE: 0 events for %s", artist_slug)
+        if results is None:
+            raise SourceError(f"DICE page for {artist_slug} had neither __NEXT_DATA__ nor JSON-LD")
+        logger.info("DICE: %d event(s) via JSON-LD for %s", len(results), artist_slug)
         return results
 
     async def _extract_from_next_data(self, url: str) -> list[EventResult] | None:
@@ -92,11 +72,12 @@ class DiceSource(EventSource):
         try:
             resp = await direct_fetch(url, source_name="DICE")
         except Exception as e:
-            logger.warning("DICE: fetch failed: %s", e)
-            return None
+            raise SourceError(f"DICE fetch failed: {e}") from e
+        if resp.status_code == 404:
+            # The slug no longer resolves — stale dice_slug, needs re-linking.
+            raise SourceError(f"DICE HTTP 404 for {url} (stale slug?)")
         if resp.status_code != 200:
-            logger.warning("DICE: fetch returned %d", resp.status_code)
-            return None
+            raise SourceError(f"DICE HTTP {resp.status_code} for {url}")
 
         soup = BeautifulSoup(resp.text, "lxml")
         tag = soup.find("script", id="__NEXT_DATA__")
@@ -131,17 +112,18 @@ class DiceSource(EventSource):
 
     async def _extract_from_json_ld(
         self, url: str, city: str
-    ) -> list[EventResult]:
-        """JSON-LD extraction via direct fetch."""
+    ) -> list[EventResult] | None:
+        """JSON-LD extraction via direct fetch. None = no JSON-LD at all."""
         try:
             resp = await direct_fetch(url, source_name="DICE")
         except Exception as e:
-            logger.warning("DICE: fetch failed: %s", e)
-            return []
+            raise SourceError(f"DICE fetch failed: {e}") from e
         if resp.status_code != 200:
-            return []
+            raise SourceError(f"DICE HTTP {resp.status_code} for {url}")
 
         json_ld = extract_json_ld(resp.text)
+        if not json_ld:
+            return None
 
         event_items = []
         for item in json_ld:

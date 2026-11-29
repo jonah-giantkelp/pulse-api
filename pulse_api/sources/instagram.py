@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 import httpx
 
 from pulse_api.config import settings
-from pulse_api.sources.base import SocialSource, SearchResult, SocialPostResult
+from pulse_api.sources.base import SocialSource, SearchResult, SocialPostResult, raise_for_status
 
 logger = logging.getLogger(__name__)
 
@@ -29,7 +29,7 @@ class InstagramSource(SocialSource):
                     headers=self.headers,
                     params={"search_query": name},
                 )
-                resp.raise_for_status()
+                raise_for_status(resp)
                 data = resp.json()
 
             users = data.get("data", {}).get("items", [])
@@ -111,7 +111,7 @@ class InstagramSource(SocialSource):
                     headers=self.headers,
                     params=params,
                 )
-                resp.raise_for_status()
+                raise_for_status(resp)
                 data = resp.json()
 
                 items = data.get("data", {}).get("items", [])

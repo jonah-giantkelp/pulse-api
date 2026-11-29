@@ -26,6 +26,7 @@ from pulse_api.sync.enrichment import (
     normalise_title,
 )
 from pulse_api.sync.persistence import link_artist_to_event, store_external_id
+from pulse_api.sync.sameday import find_same_day_match
 
 logger = logging.getLogger(__name__)
 
@@ -67,7 +68,7 @@ def find_by_external_id(source: str, external_id: str) -> dict | None:
 
 
 def find_by_fingerprint(fp: str) -> dict | None:
-    """Look up an existing event by strict fingerprint (venue+city+date)."""
+    """Look up an existing event by strict fingerprint (venue+date)."""
     try:
         result = (
             supabase.table("events")
@@ -177,8 +178,9 @@ def deduplicate_event(event: dict) -> dict | None:
 
     Priority:
     1. Exact match on (source, source_id) in event_external_ids
-    2. Strict fingerprint (venue+city+date) — safe for cross-artist linking
+    2. Strict fingerprint (venue+date) — safe for cross-artist linking
     3. Loose fingerprint (city+date) — same-artist only
+    4. Same artist on the same day — rules on venue/city/country, AI if unsure
 
     Returns the event for upsert, or None if it was merged into an existing one.
     """
@@ -189,7 +191,7 @@ def deduplicate_event(event: dict) -> dict | None:
     existing = find_by_external_id(source, source_id) if source_id else None
     match_tier = "external_id"
 
-    # --- 2. Strict fingerprint (venue+city+date) ---
+    # --- 2. Strict fingerprint (venue+date) ---
     if not existing:
         fp = event.get("fingerprint")
         if fp:
@@ -205,11 +207,20 @@ def deduplicate_event(event: dict) -> dict | None:
             )
             match_tier = "loose"
 
+    # --- 4. Same artist, same local day — venue/city/country rules, AI if unsure ---
+    if not existing:
+        existing = find_same_day_match(event)
+        match_tier = "sameday"
+
     if not existing:
         return event
 
     # --- Match found — merge ---
     same_artist = existing.get("artist_id") == event.get("artist_id")
+    if match_tier == "sameday" and not same_artist:
+        # Candidate came via event_artists: this artist is on the bill, so for
+        # dedup purposes it is "their" event too.
+        same_artist = True
 
     existing_is_ticketing = existing["source"] in TICKETING_SOURCES
     new_is_ticketing = source in TICKETING_SOURCES
@@ -434,11 +445,15 @@ def batch_dedup(events: list[dict]) -> tuple[list[dict], dict[str, list[dict]]]:
         if ra != rb:
             parent[ra] = rb
 
+    # Only events on the SAME day can be duplicates. Without this guard a
+    # five-night residency ("Four Tet" x5 at ICA) or a party series collapses
+    # into one event — and we pay for an AI call to get that wrong answer.
+    dates = [(e.get("date") or "")[:10] for e in after_fp]
     for i in range(len(after_fp)):
-        if not norms[i]:
+        if not norms[i] or not dates[i]:
             continue
         for j in range(i + 1, len(after_fp)):
-            if not norms[j]:
+            if not norms[j] or dates[j] != dates[i]:
                 continue
             ratio = SequenceMatcher(None, norms[i], norms[j]).ratio()
             if ratio >= 0.6:

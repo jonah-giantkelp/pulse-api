@@ -7,6 +7,7 @@ import httpx
 from flask import request, jsonify, g
 from supabase import create_client
 
+from pulse_api.alerts import notify_admin
 from pulse_api.config import settings
 
 logger = logging.getLogger(__name__)
@@ -22,8 +23,6 @@ _supabase = create_client(settings.supabase_url, settings.supabase_key)
 # flipping approved=false. Cached per-process: approved users for 10 min,
 # blocked for 30 s so a flip takes effect quickly.
 
-APPROVAL_NOTIFY_EMAIL = "jonah@giantkelp.xyz"
-
 # Paths a signed-in but unapproved user may still use: checking their own
 # status, and deleting their account.
 _APPROVAL_EXEMPT = {("GET", "/me/access"), ("DELETE", "/me/account")}
@@ -33,30 +32,12 @@ _approval_cache: dict[str, tuple[bool, float]] = {}
 
 def _notify_new_signup(email: str | None) -> None:
     """Best-effort heads-up that someone new has signed up."""
-    if not settings.postmark_server_token:
-        return
-    try:
-        httpx.post(
-            "https://api.postmarkapp.com/email",
-            headers={
-                "Accept": "application/json",
-                "X-Postmark-Server-Token": settings.postmark_server_token,
-            },
-            json={
-                "From": settings.postmark_from_email,
-                "To": APPROVAL_NOTIFY_EMAIL,
-                "Subject": f"New Pulse signup: {email or 'unknown'}",
-                "TextBody": (
-                    f"Someone new signed up to Pulse.\n\nEmail: {email}\n\n"
-                    "They're already approved. To switch them off, set "
-                    "approved=false on their user_approvals row in Supabase."
-                ),
-                "MessageStream": "outbound",
-            },
-            timeout=10,
-        )
-    except Exception as e:
-        logger.warning("[APPROVAL] Notify email failed: %s", str(e)[:120])
+    notify_admin(
+        f"New Pulse signup: {email or 'unknown'}",
+        f"Someone new signed up to Pulse.\n\nEmail: {email}\n\n"
+        "They're already approved. To switch them off, set "
+        "approved=false on their user_approvals row in Supabase.",
+    )
 
 
 def is_approved(user_id: str, email: str | None = None) -> bool:
@@ -88,6 +69,36 @@ def is_approved(user_id: str, email: str | None = None) -> bool:
 
     _approval_cache[user_id] = (approved, now + (600 if approved else 30))
     return approved
+
+
+_admin_cache: dict[str, tuple[bool, float]] = {}
+
+
+def is_admin(user_id: str) -> bool:
+    """Whether this user has is_admin on their user_approvals row. Cached 5 min."""
+    now = time.time()
+    cached = _admin_cache.get(user_id)
+    if cached and now < cached[1]:
+        return cached[0]
+    rows = (
+        _supabase.table("user_approvals").select("is_admin").eq("user_id", user_id).execute().data
+    )
+    flag = bool(rows and rows[0].get("is_admin"))
+    _admin_cache[user_id] = (flag, now + 300)
+    return flag
+
+
+def require_admin(f):
+    """require_auth plus the is_admin flag. 404 (not 403) so the admin surface stays invisible."""
+
+    @wraps(f)
+    @require_auth
+    def decorated(*args, **kwargs):
+        if not is_admin(g.user_id):
+            return jsonify({"error": "Not found"}), 404
+        return f(*args, **kwargs)
+
+    return decorated
 
 
 def require_auth(f):

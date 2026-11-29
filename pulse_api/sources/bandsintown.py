@@ -7,8 +7,11 @@ and read the canonical events list from:
     window.__data.artistView.body.events.upcomingEvents.events[]
 
 Each item already has clean fields (`id`, `venueName`, `location`,
-`eventUrl`, `startsAt`, `timezone`) — no markdown scraping, no HTML
-anchor parsing, no proxy.
+`eventUrl`, `startsAt`, `timezone`).
+
+Since 2026 the pages sit behind Cloudflare's managed challenge, so the HTML
+comes from the shared headless-browser session in `sources/browser.py`
+(2captcha-solved, one session per sync run).
 """
 
 import json
@@ -18,8 +21,8 @@ from urllib.parse import quote
 
 from dateutil import parser as dateparser
 
-from pulse_api.sources.base import EventSource, SearchResult, EventResult
-from pulse_api.sources.scraping import direct_fetch, search_url
+from pulse_api.sources.base import EventSource, SearchResult, EventResult, SourceError
+from pulse_api.sources.scraping import search_url
 
 logger = logging.getLogger(__name__)
 
@@ -67,32 +70,37 @@ class BandsintownSource(EventSource):
         url = f"https://www.bandsintown.com/a/{slug}"
 
         events = await self._fetch_via_next_data(url)
-        if events is None:
-            logger.warning("Bandsintown: parse failed for %s", artist_name)
-            return []
-
         logger.info("Bandsintown: %d event(s) for %s", len(events), artist_name)
         return events
 
-    async def _fetch_via_next_data(self, url: str) -> list[EventResult] | None:
-        """Return parsed events, or None if parsing failed.
+    async def _fetch_via_next_data(self, url: str) -> list[EventResult]:
+        """Return parsed events, raising SourceError when there's no answer.
 
         An empty list means "page loaded fine, artist has no upcoming events"
-        — that's a definitive answer.
+        — that's a definitive answer. A blocked fetch (Cloudflare challenge),
+        a transport error or a page without the expected JSON is not, and
+        must surface as an error rather than a quiet zero.
         """
         try:
-            resp = await direct_fetch(url, source_name="Bandsintown")
+            from pulse_api.sources.browser import get_session
+            status, html = await get_session().fetch_html(url)
+        except SourceError:
+            raise
         except Exception as e:
-            logger.warning("Bandsintown: fetch failed: %s", e)
-            return None
+            raise SourceError(f"Bandsintown browser fetch failed: {e}") from e
 
         # Bandsintown sometimes returns 404 even for valid artists, but
         # still embeds window.__data with artistView — so we don't bail
         # on non-200 alone. We try to parse regardless.
-        data = _extract_window_data(resp.text)
+        data = _extract_window_data(html)
         if not data:
-            logger.debug("Bandsintown: window.__data not found on page")
-            return None
+            if status == 404:
+                raise SourceError(f"Bandsintown HTTP 404 for {url} (stale id?)")
+            blocked = "cloudflare" in html.lower()
+            raise SourceError(
+                f"Bandsintown HTTP {status}, no window.__data"
+                + (" (Cloudflare challenge)" if blocked else "")
+            )
 
         try:
             raw_events = (
@@ -100,8 +108,12 @@ class BandsintownSource(EventSource):
                 ["upcomingEvents"]["events"]
             )
         except (KeyError, TypeError):
-            logger.debug("Bandsintown: upcomingEvents.events path missing")
-            return None
+            if status == 404:
+                # 404 pages still carry window.__data, just no artistView body.
+                raise SourceError(f"Bandsintown HTTP 404 for {url} (stale id?)") from None
+            raise SourceError(
+                f"Bandsintown HTTP {status}: upcomingEvents.events path missing"
+            ) from None
 
         results = []
         for e in raw_events:
@@ -207,3 +219,16 @@ def _combine_date_tz(iso_local: str | None, tz_name: str | None) -> str | None:
         return dt.isoformat()
     except Exception:
         return iso_local
+
+
+async def fetch_page_name(slug: str) -> str | None:
+    """Load an artist page and return the artist name Bandsintown shows, or None on 404."""
+    from pulse_api.sources.browser import get_session
+
+    url = f"https://www.bandsintown.com/a/{quote(slug, safe='-')}"
+    status, html = await get_session().fetch_html(url)
+    data = _extract_window_data(html)
+    if not data:
+        raise SourceError(f"Bandsintown HTTP {status}, no window.__data for {slug}")
+    name = (data.get("artistView") or {}).get("body", {}).get("topSection", {}).get("name")
+    return name or None

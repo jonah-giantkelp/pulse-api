@@ -17,6 +17,7 @@ from pulse_api.config import settings
 logger = logging.getLogger(__name__)
 
 JINA_PREFIX = "https://r.jina.ai/"
+WEB_SEARCH_MODEL = "gpt-5-search-api"
 
 
 # ─────────────────────────────────────────────
@@ -104,15 +105,19 @@ async def search_url(
         from giantkelp_ai import AIAgent
 
         agent = AIAgent(provider="openai", agent_name="slug_search")
+        # giantkelp-ai 0.1.x defaults to gpt-4o-search-preview, which OpenAI
+        # retired (404 since ~Sep 2026, silently killing all slug discovery).
+        agent.providers_cfg["openai"]["web_search_model"] = WEB_SEARCH_MODEL
         ai_query = (
             f"Find the exact URL for the artist \"{query}\" on {site}. "
             f"The URL must contain \"{needle}\". "
-            f"Return ONLY the URL, nothing else."
+            f"Return ONLY the URL, nothing else. If you cannot find a real page, return NONE."
         )
         result = agent.web_search(
             query=ai_query,
             scope="fast",
             max_results=5,
+            search_context_size="low",
         )
         metrics.record(
             "url-search", "search",

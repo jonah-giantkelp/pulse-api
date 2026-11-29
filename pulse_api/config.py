@@ -25,6 +25,7 @@ class Settings(BaseSettings):
 
     # Bandsintown
     bandsintown_app_id: str = ""
+    two_captcha_api_key: str = ""  # TWO_CAPTCHA_API_KEY — Cloudflare challenge solving
 
     # RapidAPI keys (one per service)
     rapidapi_instagram_key: str = ""

@@ -3,7 +3,7 @@ import logging
 import httpx
 
 from pulse_api.config import settings
-from pulse_api.sources.base import EventSource, SearchResult, EventResult
+from pulse_api.sources.base import EventSource, SearchResult, EventResult, raise_for_status
 
 logger = logging.getLogger(__name__)
 
@@ -25,7 +25,7 @@ class TicketmasterSource(EventSource):
                 f"{BASE_URL}/attractions",
                 params=self._params(keyword=name, classificationName="music"),
             )
-            resp.raise_for_status()
+            raise_for_status(resp)
             data = resp.json()
 
         attractions = data.get("_embedded", {}).get("attractions", [])
@@ -54,14 +54,17 @@ class TicketmasterSource(EventSource):
         async with httpx.AsyncClient() as client:
             resp = await client.get(
                 f"{BASE_URL}/events",
+                # Worldwide: no countryCode. Pulse tracks 10 cities across GB, FR,
+                # NL, BE, DE, US and ES; the GB-only filter hid every non-UK date.
+                # Geo canonicalisation downstream maps venues to tracked cities.
                 params=self._params(
                     attractionId=artist_id,
-                    countryCode="GB",
                     classificationName="music",
                     sort="date,asc",
+                    size=200,
                 ),
             )
-            resp.raise_for_status()
+            raise_for_status(resp)
             data = resp.json()
 
         events = data.get("_embedded", {}).get("events", [])

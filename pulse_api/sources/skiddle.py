@@ -3,7 +3,7 @@ import logging
 import httpx
 
 from pulse_api.config import settings
-from pulse_api.sources.base import EventSource, SearchResult, EventResult
+from pulse_api.sources.base import EventSource, SearchResult, EventResult, raise_for_status
 
 logger = logging.getLogger(__name__)
 
@@ -24,7 +24,7 @@ class SkiddleSource(EventSource):
                 f"{BASE_URL}/artists",
                 params=self._params(name=name),
             )
-            resp.raise_for_status()
+            raise_for_status(resp)
             data = resp.json()
 
         artists = data.get("results", [])
@@ -55,7 +55,7 @@ class SkiddleSource(EventSource):
                     eventcode="LIVE",
                 ),
             )
-            resp.raise_for_status()
+            raise_for_status(resp)
             data = resp.json()
 
         events = data.get("results", [])

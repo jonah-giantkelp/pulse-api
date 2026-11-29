@@ -3,7 +3,7 @@ import logging
 import httpx
 
 from pulse_api.config import settings
-from pulse_api.sources.base import EventSource, SearchResult, EventResult
+from pulse_api.sources.base import EventSource, SearchResult, EventResult, raise_for_status
 
 logger = logging.getLogger(__name__)
 
@@ -25,7 +25,7 @@ class ConcertsTrackerSource(EventSource):
                 headers=self.headers,
                 params={"keyword": name, "types": "artist"},
             )
-            resp.raise_for_status()
+            raise_for_status(resp)
             data = resp.json()
 
         if isinstance(data, list):
@@ -74,7 +74,7 @@ class ConcertsTrackerSource(EventSource):
                 headers=self.headers,
                 params={"artist_id": artist_id},
             )
-            resp.raise_for_status()
+            raise_for_status(resp)
             data = resp.json()
 
         if isinstance(data, list):
@@ -146,7 +146,7 @@ class ConcertsTrackerSource(EventSource):
                 headers=self.headers,
                 params=params,
             )
-            resp.raise_for_status()
+            raise_for_status(resp)
             data = resp.json()
 
         events = data if isinstance(data, list) else data.get("results", data.get("data", []))

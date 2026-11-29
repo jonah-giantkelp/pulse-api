@@ -3,7 +3,7 @@ import logging
 import httpx
 from datetime import datetime
 
-from pulse_api.sources.base import EventSource, SearchResult, EventResult
+from pulse_api.sources.base import EventSource, SearchResult, EventResult, SourceError
 
 logger = logging.getLogger(__name__)
 
@@ -127,8 +127,7 @@ class RASource(EventSource):
         if not artist_id_or_slug.isdigit():
             numeric_id = await self._resolve_numeric_id(artist_id_or_slug)
             if not numeric_id:
-                logger.warning("RA: could not resolve slug %r", artist_id_or_slug)
-                return []
+                raise SourceError(f"RA could not resolve slug {artist_id_or_slug!r}")
 
         return await self._get_artist_events(numeric_id, city)
 
@@ -183,13 +182,11 @@ class RASource(EventSource):
             data = resp.json()
 
         if data.get("errors"):
-            logger.warning("RA: GraphQL errors for ID %s: %s", numeric_id, data["errors"])
-            return []
+            raise SourceError(f"RA GraphQL errors for ID {numeric_id}: {data['errors']}")
 
         artist_data = data.get("data", {}).get("artist")
         if not artist_data:
-            logger.warning("RA: no artist data for ID %s", numeric_id)
-            return []
+            raise SourceError(f"RA returned no artist for ID {numeric_id} (stale ra_id?)")
 
         events = artist_data.get("events", [])
         logger.info(

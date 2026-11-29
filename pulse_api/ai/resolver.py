@@ -17,6 +17,7 @@ from pulse_api.sources.skiddle import SkiddleSource
 from pulse_api.sources.concerts import ConcertsTrackerSource
 from pulse_api.sources.ra import RASource
 from pulse_api.sources.dice import DiceSource
+from pulse_api.sources.songkick import SongkickSource
 from pulse_api.sources.base import SearchResult
 from pulse_api.sources.musicbrainz import get_artist_details as mb_get_artist_details
 from pulse_api.db import supabase
@@ -31,6 +32,7 @@ PLATFORMS = {
     "concerts_tracker": ConcertsTrackerSource,
     "ra": RASource,
     "dice": DiceSource,
+    "songkick": SongkickSource,
 }
 
 RESOLUTION_PROMPT = """You are matching the musical artist "{artist_name}" across multiple platforms.
@@ -54,14 +56,103 @@ Return a JSON object with this exact structure:
 }}
 
 Rules:
+- platform_id MUST be copied verbatim from the IDs listed for that platform. Never construct, guess or
+  recall an ID — an ID that is not in the list is wrong even if it looks plausible.
 - If a result has an EXACT name match (case-insensitive), that is almost certainly correct — set confidence to "high"
 - If there is one clear match, set confidence to "high"
 - If there are multiple plausible matches, set confidence to "medium" and pick the most likely
-- If no results seem to match, set platform_id to null and confidence to "low"
-- Consider that smaller/niche artists may not be on every platform
+- If no result is this artist, set platform_id to null and confidence to "low". Many artists are not
+  on every platform; null is the correct answer then.
 - For unusual or distinctive artist names (e.g. "Hunee", "Antal", "Objekt"), an exact name match is very strong evidence
-- Do NOT return null just because there are also non-matching results — focus on the best match
 """
+
+
+def _norm(name: str) -> str:
+    import re
+    import unicodedata
+    s = unicodedata.normalize("NFKD", name or "")
+    s = "".join(c for c in s if not unicodedata.combining(c)).lower().replace("&", " and ")
+    return re.sub(r"[^a-z0-9]+", "", s)
+
+
+def _candidate_rows(items: list[SearchResult]) -> list[dict]:
+    return [
+        {"platform_id": r.platform_id, "name": r.name, "url": r.url,
+         "followers": r.followers, "bio": r.bio}
+        for r in items
+    ]
+
+
+async def match_platforms(
+    artist_name: str,
+    disamb_text: str,
+    search_results: dict[str, list[SearchResult]],
+) -> dict[str, dict]:
+    """Turn per-platform search results into resolution matches.
+
+    Cost control: a platform with no candidates is `not_found` and one whose
+    single candidate is an exact (normalised) name match is `resolved` —
+    neither goes near the model. Only genuinely ambiguous platforms are sent
+    to the AI, in one call, and an AI-returned id is accepted only if it is
+    one of the candidates (a fabricated id can never be stored).
+    """
+    matches: dict[str, dict] = {}
+    pending: dict[str, list[SearchResult]] = {}
+    target = _norm(artist_name)
+
+    for platform, items in search_results.items():
+        usable = [r for r in items if r.platform_id and not (r.extra and r.extra.get("is_private"))]
+        exact = [r for r in usable if _norm(r.name) == target]
+        if not usable:
+            matches[platform] = {"platform_id": None, "confidence": "low", "status": "not_found",
+                                 "reasoning": "no search results", "candidates": []}
+        elif len(exact) == 1 and len(usable) == 1:
+            matches[platform] = {"platform_id": exact[0].platform_id, "confidence": "high",
+                                 "status": "resolved", "reasoning": "single exact name match (no AI)",
+                                 "candidates": _candidate_rows(usable)}
+        else:
+            pending[platform] = usable
+
+    if pending:
+        print(f"  🤖 AI matching {len(pending)} ambiguous platform(s): {', '.join(pending)}")
+        prompt = RESOLUTION_PROMPT.format(
+            artist_name=artist_name, disambiguator=disamb_text,
+            platform_results=_format_results(pending),
+        )
+        agent = AIAgent(provider="openai", agent_name="artist_resolver")
+        response = agent.fast_completion(user_prompt=prompt, json_output=True)
+        metrics.record("resolution", "fast", input_chars=len(prompt),
+                       output_chars=metrics.response_chars(response))
+        ai_matches = (json.loads(response) if isinstance(response, str) else response).get("matches", {})
+
+        for platform, items in pending.items():
+            match = ai_matches.get(platform) or {}
+            pid = match.get("platform_id")
+            confidence = match.get("confidence", "low")
+            reasoning = match.get("reasoning", "")
+            valid_ids = {r.platform_id for r in items}
+            if pid is not None and str(pid) not in valid_ids:
+                logger.warning("Resolver: AI returned %r for %s which is not a candidate — dropped",
+                               pid, platform)
+                pid, confidence = None, "low"
+                reasoning = f"AI id not among candidates ({reasoning[:60]})"
+            if pid is None:
+                status = "not_found"
+            elif confidence in ("high", "medium"):
+                status = "resolved"
+            else:
+                status = "ambiguous"
+            matches[platform] = {"platform_id": None if pid is None else str(pid),
+                                 "confidence": confidence, "status": status,
+                                 "reasoning": reasoning, "candidates": _candidate_rows(items)}
+    else:
+        print("  ⚡ All platforms resolved without AI")
+
+    print(f"\n📋 Resolution results:")
+    for platform, m in matches.items():
+        icon = {"resolved": "✅", "not_found": "⚫", "ambiguous": "🟡"}[m["status"]]
+        print(f"  {icon} {platform}: {m['platform_id'] or 'not found'} ({m['confidence']}) — {m['reasoning'][:60]}")
+    return matches
 
 
 def _format_results(
@@ -138,66 +229,10 @@ async def resolve_artist(
     # Step 1: fan out searches
     search_results = await search_all_platforms(artist_name)
 
-    # Step 2: AI matching
-    print(f"\n🤖 Asking AI to match \"{artist_name}\" across platforms...")
+    # Step 2+3: match (AI only where ambiguous), statuses
     disamb_text = f"Additional context: {disambiguator}" if disambiguator else ""
-    prompt = RESOLUTION_PROMPT.format(
-        artist_name=artist_name,
-        disambiguator=disamb_text,
-        platform_results=_format_results(search_results),
-    )
-
-    agent = AIAgent(provider="openai", agent_name="artist_resolver")
-    response = agent.smart_completion(
-        user_prompt=prompt,
-        json_output=True,
-    )
-    metrics.record(
-        "resolution", "smart",
-        input_chars=len(prompt),
-        output_chars=metrics.response_chars(response),
-    )
-
-    ai_matches = (json.loads(response) if isinstance(response, str) else response)["matches"]
-
-    # Step 3: determine statuses and what needs review
-    matches = {}
-    needs_review = []
-
-    print(f"\n📋 Resolution results:")
-    for platform, match in ai_matches.items():
-        pid = match.get("platform_id")
-        confidence = match.get("confidence", "low")
-
-        if pid is None:
-            status = "not_found"
-            icon = "⚫"
-        elif confidence in ("high", "medium"):
-            status = "resolved"
-            icon = "✅" if confidence == "high" else "🔵"
-        else:
-            status = "ambiguous"
-            icon = "🟡"
-            needs_review.append(platform)
-
-        print(f"  {icon} {platform}: {pid or 'not found'} ({confidence}) — {match.get('reasoning', '')[:60]}")
-
-        matches[platform] = {
-            "platform_id": pid,
-            "confidence": confidence,
-            "reasoning": match.get("reasoning", ""),
-            "status": status,
-            "candidates": [
-                {
-                    "platform_id": r.platform_id,
-                    "name": r.name,
-                    "url": r.url,
-                    "followers": r.followers,
-                    "bio": r.bio,
-                }
-                for r in search_results.get(platform, [])
-            ],
-        }
+    matches = await match_platforms(artist_name, disamb_text, search_results)
+    needs_review = [p for p, m in matches.items() if m["status"] == "ambiguous"]
 
     # Step 4: create artist record with high-confidence matches
     artist_data = {"name": artist_name, "active": True}
@@ -212,6 +247,7 @@ async def resolve_artist(
         "concerts_tracker": "concerts_tracker_id",
         "ra": "ra_id",
         "dice": "dice_slug",
+        "songkick": "songkick_id",
     }
 
     for platform, match in matches.items():
@@ -299,6 +335,7 @@ _SEARCH_ONLY_PLATFORMS = {
     "skiddle",
     "concerts_tracker",
     "dice",
+    "songkick",
 }
 
 # MB key → platform name in PLATFORMS dict (for fallback search)
@@ -370,71 +407,19 @@ async def resolve_artist_from_mbid(mbid: str) -> dict:
         *[_search(p, cls) for p, cls in remaining_platforms.items()]
     )
 
-    # --- AI matching for remaining platforms ---
-    matches = {}
-
-    if search_results:
-        print(f"\n🤖 Asking AI to match remaining platforms...")
-        context_parts = []
-        if mb["disambiguation"]:
-            context_parts.append(f"Disambiguation: {mb['disambiguation']}")
-        if mb["country"]:
-            context_parts.append(f"Country: {mb['country']}")
-        if mb["genres"]:
-            context_parts.append(f"Genres: {', '.join(mb['genres'])}")
-        disamb_text = (
-            "Additional context from MusicBrainz: " + "; ".join(context_parts)
-            if context_parts else ""
-        )
-
-        prompt = RESOLUTION_PROMPT.format(
-            artist_name=artist_name,
-            disambiguator=disamb_text,
-            platform_results=_format_results(search_results),
-        )
-
-        agent = AIAgent(provider="openai", agent_name="artist_resolver")
-        response = agent.smart_completion(
-            user_prompt=prompt,
-            json_output=True,
-        )
-        metrics.record(
-            "resolution", "smart",
-            input_chars=len(prompt),
-            output_chars=metrics.response_chars(response),
-        )
-
-        parsed = json.loads(response) if isinstance(response, str) else response
-        ai_matches = parsed["matches"]
-        print(f"  🧠 AI raw matches: {json.dumps(ai_matches, indent=2)[:600]}")
-
-        for platform, match in ai_matches.items():
-            pid = match.get("platform_id")
-            confidence = match.get("confidence", "low")
-
-            if pid is None:
-                status = "not_found"
-            elif confidence in ("high", "medium"):
-                status = "resolved"
-            else:
-                status = "ambiguous"
-
-            matches[platform] = {
-                "platform_id": pid,
-                "confidence": confidence,
-                "reasoning": match.get("reasoning", ""),
-                "status": status,
-                "candidates": [
-                    {
-                        "platform_id": r.platform_id,
-                        "name": r.name,
-                        "url": r.url,
-                        "followers": r.followers,
-                        "bio": r.bio,
-                    }
-                    for r in search_results.get(platform, [])
-                ],
-            }
+    # --- Match remaining platforms (AI only where ambiguous) ---
+    context_parts = []
+    if mb["disambiguation"]:
+        context_parts.append(f"Disambiguation: {mb['disambiguation']}")
+    if mb["country"]:
+        context_parts.append(f"Country: {mb['country']}")
+    if mb["genres"]:
+        context_parts.append(f"Genres: {', '.join(mb['genres'])}")
+    disamb_text = (
+        "Additional context from MusicBrainz: " + "; ".join(context_parts)
+        if context_parts else ""
+    )
+    matches = await match_platforms(artist_name, disamb_text, search_results) if search_results else {}
 
     # --- Build artist record ---
     artist_data = {
@@ -458,6 +443,7 @@ async def resolve_artist_from_mbid(mbid: str) -> dict:
         "concerts_tracker": "concerts_tracker_id",
         "ra": "ra_id",
         "dice": "dice_slug",
+        "songkick": "songkick_id",
     }
 
     needs_review = []
@@ -590,6 +576,7 @@ async def update_resolution(
         "concerts_tracker": "concerts_tracker_id",
         "ra": "ra_id",
         "dice": "dice_slug",
+        "songkick": "songkick_id",
     }
 
     col = platform_to_column.get(platform)

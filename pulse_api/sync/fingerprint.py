@@ -1,7 +1,7 @@
 """Fingerprint primitives for event deduplication.
 
 Two fingerprint kinds:
-  * strict   — venue + city + date  (safe for cross-artist linking)
+  * strict   — venue + date         (safe for cross-artist linking)
   * loose    — city + date          (same-artist only)
 
 Plus the normalisers feeding them. No internal pulse_api deps.
@@ -9,6 +9,7 @@ Plus the normalisers feeding them. No internal pulse_api deps.
 
 import hashlib
 import re
+import unicodedata
 
 from dateutil import parser as dateparser
 
@@ -24,6 +25,16 @@ def date_bucket(date: str | None) -> str | None:
         return date[:10]
 
 
+def fold(text: str) -> str:
+    """Lower-case and strip diacritics: "München" → "munchen", "Göteborg" → "goteborg".
+
+    Sources disagree on spelling far more than on substance; fingerprints
+    must not see the difference.
+    """
+    nfkd = unicodedata.normalize("NFKD", text)
+    return "".join(ch for ch in nfkd if not unicodedata.combining(ch)).lower()
+
+
 def normalise_city(city: str | None) -> str:
     """Normalise a city string for fingerprinting.
 
@@ -32,7 +43,7 @@ def normalise_city(city: str | None) -> str:
     """
     if not city:
         return "unknown"
-    city_lower = city.lower().strip()
+    city_lower = fold(city).strip()
 
     # Try to extract a known city name from a full address
     _KNOWN_CITIES = [
@@ -59,7 +70,7 @@ def normalise_venue(venue: str | None) -> str:
     """
     if not venue:
         return "unknown"
-    v = venue.lower().strip()
+    v = fold(venue).strip()
     # Strip common punctuation that differs across sources
     v = re.sub(r"[^a-z0-9 ]", "", v)
     # Collapse whitespace
@@ -73,12 +84,18 @@ def make_fingerprint(
     date: str | None,
     city: str | None = None,
 ) -> str | None:
-    """Strict fingerprint: venue + city + date.
+    """Strict fingerprint: venue + date.
+
+    The city is deliberately NOT part of the key. Sources spell it every
+    way imaginable (München/Munich, Praha 9/Prague, Assago/Milan) while the
+    venue name is stable, and the same venue on the same date is the same
+    show whatever the city string says. `city` is accepted for call
+    compatibility and ignored.
 
     Returns None when venue is missing/unknown — two events without
     venues should NOT be assumed identical just because they share a
-    city and date.  Use make_fingerprint_loose for same-artist dedup
-    where that assumption is safe.
+    date.  Use make_fingerprint_loose for same-artist dedup where that
+    assumption is safe.
     """
     bucket = date_bucket(date)
     if not bucket:
@@ -88,8 +105,7 @@ def make_fingerprint(
     if venue_norm == "unknown":
         return None
 
-    city_norm = normalise_city(city)
-    raw = f"{venue_norm}|{city_norm}|{bucket}"
+    raw = f"{venue_norm}|{bucket}"
     return hashlib.sha256(raw.encode()).hexdigest()[:16]
 
 

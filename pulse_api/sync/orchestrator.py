@@ -28,9 +28,13 @@ from pulse_api.sources.dice import DiceSource
 from pulse_api.sources.instagram import InstagramSource
 from pulse_api.sources.ra import RASource
 from pulse_api.sources.skiddle import SkiddleSource
+from pulse_api.sources.songkick import SongkickSource
 from pulse_api.sources.ticketmaster import TicketmasterSource
 from pulse_api.sources.twitter import TwitterSource
 from pulse_api.sources.website import scrape_artist_website
+from pulse_api.sources.browser import close_session
+from pulse_api.sync.health import SourceHealth
+from pulse_api.sync.errors import explain_shapes, shape_hash
 from pulse_api.sync.adapters import event_to_row, post_to_row
 from pulse_api.sync.cursors import (
     get_cursor,
@@ -80,6 +84,7 @@ def _log_sync(
             "source": source,
             "status": status,
             "error_message": error,
+            "error_shape": shape_hash(error) if error else None,
             "events_found": events_found,
             "posts_found": posts_found,
         }).execute()
@@ -87,7 +92,9 @@ def _log_sync(
         pass  # Don't let logging failures break the sync
 
 
-async def sync_events_for_artist(artist: dict) -> list[dict]:
+async def sync_events_for_artist(
+    artist: dict, health: SourceHealth | None = None
+) -> list[dict]:
     results = []
     city = artist.get("city")
     name = artist["name"]
@@ -113,10 +120,14 @@ async def sync_events_for_artist(artist: dict) -> list[dict]:
             else:
                 logger.info("    ⚪ %s: 0 events", source_name)
             _log_sync(artist["id"], source_name, "success", events_found=len(events))
+            if health:
+                health.record_success(source_name, len(events))
         except Exception as e:
             err = str(e).split("\n")[0][:80]
             logger.error("    ❌ %s: %s", source_name, err)
             _log_sync(artist["id"], source_name, "error", error=str(e))
+            if health:
+                health.record_error(source_name, str(e))
 
     async def _sync_website():
         if not artist.get("website_url"):
@@ -135,18 +146,23 @@ async def sync_events_for_artist(artist: dict) -> list[dict]:
             else:
                 logger.info("    ⚪ website: 0 events")
             _log_sync(artist["id"], "website", "success", events_found=len(events))
+            if health:
+                health.record_success("website", len(events))
         except Exception as e:
             err = str(e).split("\n")[0][:80]
             logger.error("    ❌ website: %s", err)
             _log_sync(artist["id"], "website", "error", error=str(e))
+            if health:
+                health.record_error("website", str(e))
 
     await asyncio.gather(
         _sync("ticketmaster", TicketmasterSource, "ticketmaster_id"),
         _sync("bandsintown", BandsintownSource, "bandsintown_name"),
         _sync("skiddle", SkiddleSource, "skiddle_id"),
-        _sync("concerts_tracker", ConcertsTrackerSource, "concerts_tracker_id"),
+        # concerts_tracker (RapidAPI) switched off 2026-11-26: budget exhausted, low value.
         _sync("ra", RASource, "ra_id"),
         _sync("dice", DiceSource, "dice_slug"),
+        _sync("songkick", SongkickSource, "songkick_id"),
         _sync_website(),
     )
 
@@ -400,6 +416,50 @@ def upsert_events(events: list[dict]):
 # ─────────────────────────────────────────────
 
 
+ADMIN_ALERT_ERROR_RATE = 0.7
+
+
+async def notify_admins_of_failures(health: SourceHealth) -> None:
+    """Push to every admin's devices when a source errored on ≥70% of its calls this run.
+
+    Reuses the event-alert APNs path, so nothing outside the repo is involved.
+    The body is the stored plain-English explanation for the commonest error.
+    """
+    from pulse_api.sync.errors import explain_by_rule, normalise
+
+    def _mostly(stats, severity: str) -> bool:
+        kinds = [(explain_by_rule(normalise(m)) or ("unknown",))[0] for m in stats.error_messages]
+        return bool(kinds) and kinds.count(severity) * 2 >= len(kinds)
+
+    # Spent paid quota (RapidAPI 429s on Instagram etc.) isn't news worth a push.
+    failing = {n: st for n, st in health.failing(ADMIN_ALERT_ERROR_RATE).items()
+               if not _mostly(st, "budget")}
+    if not failing:
+        return
+    try:
+        from pulse_api import push
+        admins = [r["user_id"] for r in supabase.table("user_approvals")
+                  .select("user_id").eq("is_admin", True).eq("approved", True).execute().data]
+        if not admins:
+            return
+        names = ", ".join(sorted(failing))
+        worst = max(failing.values(), key=lambda s: s.error_rate)
+        why = None
+        if worst.last_error:
+            ruled = explain_by_rule(normalise(worst.last_error))
+            why = ruled[1] if ruled else None
+        body = " · ".join(f"{n} {int(s.error_rate * 100)}% errors ({s.errors}/{s.attempts})"
+                          for n, s in sorted(failing.items()))
+        if why:
+            body += f"\n{why}"
+        title = f"Scraper down: {names}" if len(failing) == 1 else f"{len(failing)} scrapers down"
+        for uid in admins:
+            await push.send_push_to_user(uid, title, body)
+        logger.info("📣 admin alert pushed to %d admin(s): %s", len(admins), names)
+    except Exception as e:
+        logger.warning("admin failure push skipped: %s", str(e)[:120])
+
+
 async def run_daily_sync(include_social: bool = True):
     logger.info("")
     logger.info("=" * 50)
@@ -415,6 +475,7 @@ async def run_daily_sync(include_social: bool = True):
         "posts_found": 0,
         "ai_gig_mentions": 0,
     }
+    health = SourceHealth()
 
     tracked = (
         supabase.table("user_artists")
@@ -482,7 +543,7 @@ async def run_daily_sync(include_social: bool = True):
         try:
             # Events
             logger.info("  📅 Events:")
-            events = await sync_events_for_artist(artist)
+            events = await sync_events_for_artist(artist, health)
         except Exception as e:
             err = str(e).split("\n")[0][:120]
             logger.error("  ❌ Event sync failed: %s", err)
@@ -741,6 +802,11 @@ async def run_daily_sync(include_social: bool = True):
             logger.warning("  ⚠️  Failed to stamp last_synced_at: %s", str(e)[:80])
 
 
+    try:
+        await close_session()
+    except Exception as e:
+        logger.warning("Browser session close failed: %s", str(e)[:80])
+
     logger.info("=" * 50)
     logger.info("✅ Sync complete!")
     logger.info("=" * 50)
@@ -755,6 +821,18 @@ async def run_daily_sync(include_social: bool = True):
     )
     for line in ai_metrics.summary_lines():
         logger.info(line)
+    for line in health.summary_lines():
+        logger.info(line)
     logger.info("=" * 50)
+
+    unhealthy = health.unhealthy()
+    run_stats["unhealthy_sources"] = sorted(unhealthy)
+    if unhealthy:
+        logger.warning("Unhealthy sources this run: %s", ", ".join(sorted(unhealthy)))
+    try:
+        explain_shapes(health.error_messages())
+    except Exception as e:
+        logger.warning("error explanations skipped: %s", str(e)[:100])
+    await notify_admins_of_failures(health)
 
     return run_stats
