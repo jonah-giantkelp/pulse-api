@@ -92,6 +92,12 @@ def _log_sync(
         pass  # Don't let logging failures break the sync
 
 
+# Sources this process must not run. Dice blocks Railway's IPs but not GitHub's,
+# so Railway sets PULSE_SKIP_SOURCES=dice and .github/workflows/sync-dice.yml
+# runs it nightly through scripts/sync_source.py (same path, same sync_log).
+SKIP_SOURCES = {s.strip() for s in os.getenv("PULSE_SKIP_SOURCES", "").split(",") if s.strip()}
+
+
 async def sync_events_for_artist(
     artist: dict, health: SourceHealth | None = None
 ) -> list[dict]:
@@ -100,6 +106,8 @@ async def sync_events_for_artist(
     name = artist["name"]
 
     async def _sync(source_name, source_cls, id_field, is_name=False):
+        if source_name in SKIP_SOURCES:
+            return   # runs elsewhere (e.g. Dice from GitHub Actions) — don't log 403s here
         id_val = artist.get(id_field)
         if not id_val:
             logger.info("    ⚪ %s: skipped (no ID)", source_name)

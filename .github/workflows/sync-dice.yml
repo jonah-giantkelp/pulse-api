@@ -1,0 +1,37 @@
+# Nightly Dice sync from a GitHub-hosted runner.
+#
+# Dice returns 403 to Railway's IP ranges but 200 to GitHub's (probed 2026-11-29),
+# so this leg runs here. It uses scripts/sync_source.py — the exact same
+# fetch → geo → dedup → upsert path as the Railway nightly — and logs to
+# sync_log under "dice", so admin health sees it like any other source.
+# Railway has PULSE_SKIP_SOURCES=dice so it doesn't also log a 403 per artist.
+#
+# Secrets required (repo → Settings → Secrets and variables → Actions):
+#   SUPABASE_URL, SUPABASE_KEY (service role), OPENAI_API_KEY
+name: sync-dice
+on:
+  schedule:
+    - cron: "0 1 * * *"        # 01:00 UTC, an hour before the Railway run at 02:00 London
+  workflow_dispatch:
+concurrency:
+  group: sync-dice
+  cancel-in-progress: false
+jobs:
+  dice:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Poetry
+        run: pipx install poetry==2.1.1
+      - name: Install dependencies
+        run: poetry install --no-interaction --no-ansi
+      - name: Sync Dice
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: poetry run python scripts/sync_source.py --source dice
